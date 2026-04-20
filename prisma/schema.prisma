@@ -1,13 +1,258 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
+// This is your Prisma schema file
 // Get a free hosted Postgres database in seconds: `npx create-db`
 
 generator client {
-  provider = "prisma-client"
-  output   = "../generated/prisma"
+  provider = "prisma-client-js"
+//output   = "../generated/prisma"
 }
 
 datasource db {
   provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── AUTH ──────────────────────────────────────
+model User {
+  id        String    @id //firebase UID
+  email     String    @unique
+  name      String
+  role      Role      @default(OPERATOR)
+  active    Boolean   @default(true)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  orders        Order[]
+  notifications Notification[]
+}
+
+enum Role {
+  ADMIN
+  OPERATOR
+}
+
+// ─── CLIENTS ───────────────────────────────────
+model Client {
+  id        String   @id @default(cuid())
+  name      String
+  phone     String?
+  email     String?  @unique
+  createdAt DateTime @default(now())
+
+  orders    Order[]
+}
+
+// ─── PROVIDERS ─────────────────────────────────
+// linked to each Purchase lot
+model Provider {
+  id        String    @id @default(cuid())
+  name      String
+  phone     String
+  email     String?
+  createdAt DateTime  @default(now())
+
+  purchases Purchase[]
+}
+
+// ─── INVENTORY ─────────────────────────────────
+// InventoryItem = "tipo" de insumo (Maíz Amarillo, Soya, etc.)
+// Purchase = cada lote comprado con su propio remaining_kg para FIFO
+model InventoryItem {
+  id            String   @id @default(cuid())
+  name          String
+  category      String                        // 'grano' | 'suplemento' | 'otro'
+  unit          String                        // 'Ton(100Kg)' | 'Bolsa 50Kg' | 'Bolsa 45Kg' | 'Bolsa 25Kg' | 'kg'
+  currentStock  Decimal  @default(0)          // SUM(purchase.remainingKg)
+  minStockLevel Decimal  @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  purchases         Purchase[]
+  recipeIngredients RecipeIngredient[]
+  notifications     Notification[]
+}
+
+model Purchase {
+  id              String        @id @default(cuid())
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id])
+  inventoryItemId String
+  provider        Provider?     @relation(fields: [providerId], references: [id])
+  providerId      String?
+  date            DateTime                      // purchaseDate — FIFO orden ASC
+  expirationDate  DateTime?       
+  weightKg        Decimal                       
+  remainingKg     Decimal
+  pricePerUnit    Decimal
+  totalPrice      Decimal                       // weightKg * pricePerUnit
+  importedFrom    String?                       // filename .xlsx;
+  createdAt       DateTime      @default(now())
+
+  consumedBy      InventoryConsumption[]
+  notifications   Notification[]
+}
+
+// ─── RECIPES ───────────────────────────────────
+model Recipe {
+  id                  String   @id @default(cuid())
+  sku                 String   @unique            // 'PON-CRE-001' ->/recibo
+  name                String   @unique            // 'Ponedora Crecimiento 1'
+  description         String?
+  unitWeightKg        Decimal  @default(46)       // {quintal(bolivia) = 46kg}
+  pricePerUnit        Decimal  @default(0)        // BOB
+  expirationTimeDays  Int?                        // expirationTimeDays(manufacturingDate)
+                                                  // NULL = ""
+                                                  // input: { quantity, unit: days|weeks|months }
+  targetAgeDays       Int?                        // birdAge(day):{ quantity, unit: days|weeks|months }
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  ingredients         RecipeIngredient[]
+  orderItems          OrderItem[]
+  batches             FinishedProductBatch[]
+}
+
+model RecipeIngredient {
+  id              String        @id @default(cuid())
+  recipe          Recipe        @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  recipeId        String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id])
+  inventoryItemId String
+  quantityKg      Decimal       // stored in kg, converted before sending: gramos / 1000(kg)
+                                // Nquintales: total = quantityKg * Nquintales
+  displayUnit     String        @default("KG")
+                                // 'KG' | 'gr.'
+  @@unique([recipeId, inventoryItemId])
+}
+
+// ─── ORDERS ────────────────────────────────────
+// Order = client order
+// OrderItem = each product line (recipe + commercial quantity)
+// totalWeightKg and totalPrice are denormalized snapshots for fast reads
+model Order {
+  id             String      @id @default(cuid())
+  orderNumber    String      @unique              // 'ORD-2025-00089' — autogenerado
+  client         Client      @relation(fields: [clientId], references: [id])
+  clientId       String
+  createdBy      User        @relation(fields: [createdById], references: [id])
+  createdById    String
+  status         OrderStatus @default(PENDING)
+  totalWeightKg  Decimal     @default(0)          // snapshot: SUM(items.quantityUnits * recipe.unitWeightKg)
+  totalPrice     Decimal     @default(0)          // snapshot: SUM(items.subtotal) ->Bs
+  notes          String?
+  deliveryDate   DateTime?
+  productionDate DateTime?   // retroactive: when was it actually made?
+                             // used as manufacturingDate in FinishedProductBatch
+                             // null = use NOW() when status → DONE
+  expirationDate DateTime?   // manual input || null = auto-calculation: productionDate + recipe.expirationTimeDays
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  items          OrderItem[]
+  notifications  Notification[]
+}
+
+enum OrderStatus {
+  PENDING
+  IN_PRODUCTION
+  DONE
+  DELIVERED
+  CANCELLED
+}
+
+// OrderItem = product from an order
+// ordersUnit(quintales)
+model OrderItem {
+  id              String   @id @default(cuid())
+  order           Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId         String
+  recipe          Recipe   @relation(fields: [recipeId], references: [id])
+  recipeId        String                         // select(product)
+  quantityUnits   Decimal                        
+  unitWeightKg    Decimal                        // 46.00 | 45.00 | 50.00
+  unitPrice       Decimal                        
+  subtotal        Decimal                        // quantityUnits * unitPrice
+
+  finishedBatch   FinishedProductBatch?          // state: IN_PRODUCTION
+
+  @@unique([orderId, recipeId])                  // one line per product per order
+}
+
+// ─── FINISHED PRODUCTS ─────────────────────────
+// One batch per OrderItem line (not per Order)
+// states:
+//   OrderItem created          → no batch yet
+//   Order → IN_PRODUCTION      → FinishedProductBatch created (PRODUCED, no stock deducted yet)
+//   Order → DONE               → FifoService.consumeForBatch() called; ingredients deducted
+//   Order → DELIVERED          → status = RESERVED
+//   Order → CANCELLED (≥ DONE) → FifoService.revertBatch(); status = SCRAPPED
+model FinishedProductBatch {
+  id                String               @id @default(cuid())
+  orderItem         OrderItem            @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  orderItemId       String               @unique    // 1:1 with OrderItem
+  recipe            Recipe               @relation(fields: [recipeId], references: [id])
+  recipeId          String
+  quantityUnits     Decimal                         // same as orderItem.quantityUnits
+  quantityKg        Decimal                         // quantityUnits * orderItem.unitWeightKg
+  status            FinishedProductStatus @default(PRODUCED)
+  manufacturingDate DateTime             @default(now())
+                                                    // set automatically when order → DONE
+                                                    // overridable for retroactive entries
+  expirationDate    DateTime?                       // manufacturingDate + recipe.expirationTimeDays
+                                                    // NULL if recipe.expirationTimeDays is null
+                                                    // overridable for retroactive entries
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  consumedFrom      InventoryConsumption[]
+}
+
+enum FinishedProductStatus {
+  PRODUCED    // manufactured, available for delivery
+  RESERVED    // order delivered — batch out the door
+  SCRAPPED    // order cancelled after production; inventory reverted
+}
+
+// ─── INVENTORY CONSUMPTION (FIFO AUDIT TRAIL) ──
+//traceability and atomic rollback on cancellation
+model InventoryConsumption {
+  id               String               @id @default(cuid())
+  purchase         Purchase             @relation(fields: [purchaseId], references: [id])
+  purchaseId       String
+  batch            FinishedProductBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  batchId          String
+  quantityConsumed Decimal              // how much of that purchase lot → this batch
+  consumedAt       DateTime             @default(now())
+
+  @@unique([purchaseId, batchId])      // one record per (purchase lot, finished batch) pair
+}
+
+// ─── NOTIFICATIONS ─────────────────────────────────
+// Generated reactively (stock changes) or by daily scan (expiry)
+model Notification {
+  id              String           @id @default(cuid())
+  user            User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userId          String?                        // null = broadcast to all users
+  inventoryItem   InventoryItem?   @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  inventoryItemId String?                        // set for stock / expiry alerts
+  purchase        Purchase?        @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  purchaseId      String?                        // set for lot-level expiry alerts
+  order           Order?           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId         String?                        // set for order cancellation alerts
+  type            AlertType
+  severity        AlertSeverity
+  message         String
+  read            Boolean          @default(false)
+  createdAt       DateTime         @default(now())
+}
+
+enum AlertType {
+  STOCK_LOW          // currentStock < 20% threshold — WARNING
+  STOCK_OUT          // currentStock = 0 — DANGER
+  EXPIRING_SOON      // purchase lot expires within 30 days — WARNING
+  EXPIRED            // purchase lot already expired — DANGER
+  ORDER_CANCELLED    // order cancelled after production — WARNING
+}
+
+enum AlertSeverity {
+  WARNING
+  DANGER
 }
